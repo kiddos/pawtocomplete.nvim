@@ -29,13 +29,14 @@ class LFU {
     }
   }
 
-  bool has_value(const T& key) { return cache_.count(key); }
+  bool has_value(const T& key) const { return cache_.count(key) > 0; }
 
   U& get(const T& key) {
     if (!cache_.count(key)) {
       put(key, U{});
+    } else {
+      increase_use_count(key);
     }
-    increase_use_count(key);
     return cache_[key].second->second;
   }
 
@@ -49,8 +50,15 @@ class LFU {
     data_[freq].erase(it);
     cache_.erase(key);
 
-    if (freq == min_freq_ && data_[freq].empty()) {
-      min_freq_++;
+    if (data_[freq].empty()) {
+      data_.erase(freq);
+      if (cache_.empty()) {
+        min_freq_ = 0;
+      } else if (freq == min_freq_) {
+        while (!data_.count(min_freq_)) {
+          min_freq_++;
+        }
+      }
     }
   }
 
@@ -70,13 +78,16 @@ class LFU {
   void increase_use_count(const T& key) {
     int freq = cache_[key].first;
     auto it = cache_[key].second;
-    std::pair<T, U> new_p = *it;
+    std::pair<T, U> new_p = std::move(*it);
     data_[freq].erase(it);
-    data_[freq + 1].push_back(new_p);
-    cache_[key] = {freq + 1, prev(data_[freq + 1].end())};
-    if (freq == min_freq_ && data_[freq].empty()) {
-      min_freq_++;
+    if (data_[freq].empty()) {
+      data_.erase(freq);
+      if (freq == min_freq_) {
+        min_freq_++;
+      }
     }
+    data_[freq + 1].push_back(std::move(new_p));
+    cache_[key] = {freq + 1, prev(data_[freq + 1].end())};
   }
 };
 

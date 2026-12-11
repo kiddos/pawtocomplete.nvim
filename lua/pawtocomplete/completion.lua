@@ -96,6 +96,23 @@ local function parse_completion_edit(edit)
   }
 end
 
+local function get_client_offset_encoding(item)
+  if item.clientId then
+    local client = lsp.get_client_by_id(item.clientId)
+    if client and client.offset_encoding then
+      return client.offset_encoding
+    end
+  end
+  return 'utf-16'
+end
+
+local function char_to_byte_col(line_str, char_col, offset_encoding)
+  if offset_encoding == 'utf-8' or char_col <= 0 then
+    return char_col
+  end
+  return vim.str_byteindex(line_str, offset_encoding, char_col, false)
+end
+
 local function apply_text_edit(item)
   local text_edit = paw.table_get(item, { 'textEdit' })
   local parsed = parse_completion_edit(text_edit)
@@ -109,45 +126,48 @@ local function apply_text_edit(item)
   end
 
   local bufnr = api.nvim_get_current_buf()
+  local offset_encoding = get_client_offset_encoding(item)
   local is_snippet = item.insertTextFormat == 2 -- 2 = Snippet format in LSP specs
   local additional_edits = item.additionalTextEdits
 
   if is_snippet then
-    local end_col = cursor[2]
+    local current_line = api.nvim_buf_get_lines(bufnr, parsed.line - 1, parsed.line, false)[1] or ''
+    local start_byte = char_to_byte_col(current_line, parsed.character, offset_encoding)
+    local end_byte = cursor[2]
     if parsed.end_character and (not parsed.end_line or parsed.end_line == parsed.line) then
-      end_col = parsed.end_character
+      end_byte = char_to_byte_col(current_line, parsed.end_character, offset_encoding)
     end
-    if end_col < parsed.character then
-      end_col = parsed.character
+    if end_byte < start_byte then
+      end_byte = start_byte
     end
 
     if additional_edits and #additional_edits > 0 then
-      local mark_id = api.nvim_buf_set_extmark(bufnr, context.ns_id, parsed.line - 1, parsed.character, {
+      local mark_id = api.nvim_buf_set_extmark(bufnr, context.ns_id, parsed.line - 1, start_byte, {
         right_gravity = true,
       })
-      lsp.util.apply_text_edits(additional_edits, bufnr, 'utf-8')
+      lsp.util.apply_text_edits(additional_edits, bufnr, offset_encoding)
       local mark_pos = api.nvim_buf_get_extmark_by_id(bufnr, context.ns_id, mark_id, {})
       api.nvim_buf_del_extmark(bufnr, context.ns_id, mark_id)
       if #mark_pos == 2 then
-        local col_delta = mark_pos[2] - parsed.character
+        local col_delta = mark_pos[2] - start_byte
         parsed.line = mark_pos[1] + 1
-        parsed.character = mark_pos[2]
-        end_col = end_col + col_delta
+        start_byte = mark_pos[2]
+        end_byte = end_byte + col_delta
       end
+      current_line = api.nvim_buf_get_lines(bufnr, parsed.line - 1, parsed.line, false)[1] or ''
     end
 
-    local current_line = api.nvim_buf_get_lines(bufnr, parsed.line - 1, parsed.line, false)[1] or ''
-    local before = current_line:sub(1, parsed.character)
-    local after = current_line:sub(end_col + 1)
+    local before = current_line:sub(1, start_byte)
+    local after = current_line:sub(end_byte + 1)
 
     local orig_ve = vim.o.virtualedit
     vim.o.virtualedit = 'onemore'
     api.nvim_buf_set_lines(bufnr, parsed.line - 1, parsed.line, false, { before .. after })
-    api.nvim_win_set_cursor(0, { parsed.line, parsed.character })
+    api.nvim_win_set_cursor(0, { parsed.line, start_byte })
     local ok, err = pcall(vim.snippet.expand, parsed.newText)
     vim.o.virtualedit = orig_ve
     if not ok then
-      error(err)
+      vim.notify('[pawtocomplete] snippet expand failed: ' .. tostring(err), vim.log.levels.WARN)
     end
   else
     local normalized_edit = {
@@ -159,13 +179,14 @@ local function apply_text_edit(item)
     if additional_edits and #additional_edits > 0 then
       vim.list_extend(edits, additional_edits)
       local end_line = parsed.end_line or parsed.line
-      local end_col = parsed.end_character or parsed.character
+      local end_line_str = api.nvim_buf_get_lines(bufnr, end_line - 1, end_line, false)[1] or ''
+      local end_col = char_to_byte_col(end_line_str, parsed.end_character or parsed.character, offset_encoding)
       mark_id = api.nvim_buf_set_extmark(bufnr, context.ns_id, end_line - 1, end_col, {
         right_gravity = true,
       })
     end
 
-    lsp.util.apply_text_edits(edits, bufnr, 'utf-8')
+    lsp.util.apply_text_edits(edits, bufnr, offset_encoding)
     if mark_id then
       local mark_pos = api.nvim_buf_get_extmark_by_id(bufnr, context.ns_id, mark_id, {})
       api.nvim_buf_del_extmark(bufnr, context.ns_id, mark_id)
@@ -173,7 +194,9 @@ local function apply_text_edit(item)
         api.nvim_win_set_cursor(0, { mark_pos[1] + 1, mark_pos[2] })
       end
     elseif #parsed.newText > 0 then
-      api.nvim_win_set_cursor(0, { parsed.line, parsed.character + #parsed.newText })
+      local line_str = api.nvim_buf_get_lines(bufnr, parsed.line - 1, parsed.line, false)[1] or ''
+      local start_byte = char_to_byte_col(line_str, parsed.character, offset_encoding)
+      api.nvim_win_set_cursor(0, { parsed.line, start_byte + #parsed.newText })
     end
   end
 end
@@ -190,7 +213,9 @@ local function make_resolve_params(item)
   return params
 end
 
-M.show_completion = function(start)
+local incomplete_cache = {}
+
+M.show_completion = function(start, cache_col)
   local base_word = find_completion_base_word(start + 1)
   if not base_word then
     base_word = ''
@@ -205,10 +230,11 @@ M.show_completion = function(start)
     max_cost = config.completion.max_cost,
   }
   local bufnr = api.nvim_get_current_buf()
-  local items = paw.get_completion_items(bufnr, pos[1], pos[2], start + 1, option)
+  local key_col = cache_col or pos[2]
+  local items = paw.get_completion_items(bufnr, pos[1], key_col, start + 1, option, pos[2])
   if fn.mode() == 'i' and #items > 0 then
     paw.interact()
-    popup_menu.open(items, {
+    local callbacks = {
       on_select = function(selected_item, _)
         apply_text_edit(selected_item)
       end,
@@ -235,8 +261,15 @@ M.show_completion = function(start)
             client:request('completionItem/resolve', make_resolve_params(item), handler, 0)
           end
         end
-      end
-    })
+      end,
+    }
+    if popup_menu.is_opened() and popup_menu.update_items then
+      popup_menu.update_items(items, callbacks)
+    else
+      popup_menu.open(items, callbacks)
+    end
+  elseif #items == 0 then
+    popup_menu.close()
   end
 end
 
@@ -256,10 +289,11 @@ local function lsp_completion_request(client, bufnr, callback)
     if context.request_ids[client.id] == req_id then
       context.request_ids[client.id] = nil
     end
-    if not err then
+    if not err and client_result then
       local items = paw.table_get(client_result, { 'items' }) or client_result
+      local is_incomplete = paw.table_get(client_result, { 'isIncomplete' }) == true
       if items then
-        callback(items)
+        callback(items, is_incomplete)
       end
     end
   end
@@ -295,7 +329,7 @@ local function can_trigger_completion(bufnr)
 end
 
 M.trigger_completion = util.debounce(function(bufnr)
-  if not can_trigger_completion(bufnr) then
+  if not can_trigger_completion(bufnr) or fn.mode() ~= 'i' then
     return
   end
 
@@ -319,20 +353,39 @@ M.trigger_completion = util.debounce(function(bufnr)
     start = math.max(start, result)
   end
 
-  popup_menu.close()
-  -- if paw.has_cache(bufnr, line, col) then
-  --   M.show_completion(start)
-  -- end
-  paw.clear_completion_items()
+  if start < 0 or start > col then
+    popup_menu.close()
+    return
+  end
 
-  if start >= 0 and start <= col then
-    for _, client in pairs(clients) do
-      if paw.table_get(client, { 'server_capabilities', 'completionProvider' }) then
-        lsp_completion_request(client, bufnr, function(items)
-          paw.insert_items(items, client.id, bufnr, line, col)
-          M.show_completion(start)
-        end)
-      end
+  local cache_key = string.format('%d:%d:%d', bufnr, line, start)
+  if paw.has_cache(bufnr, line, start) and not incomplete_cache[cache_key] then
+    M.show_completion(start, start)
+    return
+  end
+
+  popup_menu.close()
+  if incomplete_cache[cache_key] then
+    paw.clear_completion_items()
+    incomplete_cache[cache_key] = nil
+  end
+
+  for _, client in pairs(clients) do
+    if paw.table_get(client, { 'server_capabilities', 'completionProvider' }) then
+      lsp_completion_request(client, bufnr, function(items, is_incomplete)
+        if not api.nvim_buf_is_valid(bufnr) or api.nvim_get_current_buf() ~= bufnr or fn.mode() ~= 'i' then
+          return
+        end
+        local cur_pos = api.nvim_win_get_cursor(0)
+        if cur_pos[1] ~= line or cur_pos[2] < start then
+          return
+        end
+        if is_incomplete then
+          incomplete_cache[cache_key] = true
+        end
+        paw.insert_items(items, client.id, bufnr, line, start)
+        M.show_completion(start, start)
+      end)
     end
   end
 end, config.completion.delay)
@@ -347,6 +400,8 @@ M.stop_completion = function()
       context.request_ids[client_id] = nil
     end
   end
+  popup_menu.close()
+  incomplete_cache = {}
   paw.clear_completion_items()
 end
 
@@ -356,6 +411,8 @@ M.auto_complete = function()
 end
 
 M.setup = function()
+  popup_menu.setup(config.completion)
+
   api.nvim_create_autocmd({ 'TextChangedI' }, {
     callback = M.auto_complete
   })
@@ -368,15 +425,19 @@ M.setup = function()
 
   api.nvim_create_autocmd({ 'BufWritePost' }, {
     callback = function()
+      incomplete_cache = {}
       paw.clear_completion_items()
     end
   })
 
-  api.nvim_set_keymap('i', '<C-Space>', '', {
-    expr = true,
-    noremap = true,
-    callback = M.auto_complete,
-  })
+  local trigger_key = config.completion.trigger_keymap or '<C-Space>'
+  if trigger_key and trigger_key ~= '' then
+    api.nvim_set_keymap('i', trigger_key, '', {
+      noremap = true,
+      silent = true,
+      callback = M.auto_complete,
+    })
+  end
 end
 
 return M

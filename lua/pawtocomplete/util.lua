@@ -38,13 +38,19 @@ end
 M.debounce = function(callback, timeout)
   local timer = nil
   local f = function(...)
+    local n = select('#', ...)
     local t = { ... }
     local handler = function()
-      callback(unpack(t))
+      timer = nil
+      callback(unpack(t, 1, n))
     end
 
     if timer ~= nil then
-      timer:stop()
+      if not timer:is_closing() then
+        timer:stop()
+        timer:close()
+      end
+      timer = nil
     end
     timer = vim.defer_fn(handler, timeout)
   end
@@ -54,14 +60,15 @@ end
 M.throttle = function(callback, timeout)
   local timer = nil
   local f = function(...)
+    local n = select('#', ...)
     local t = { ... }
     if timer ~= nil then
       return
     end
 
     timer = vim.defer_fn(function()
-      callback(unpack(t))
       timer = nil
+      callback(unpack(t, 1, n))
     end, timeout)
   end
   return f

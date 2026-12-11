@@ -50,7 +50,7 @@ bool has_none_space(const char* s) {
   size_t len = strlen(s);
   if (len > 0) {
     for (size_t i = 0; i < len; ++i) {
-      if (!isspace(s[i])) {
+      if (!std::isspace(static_cast<unsigned char>(s[i]))) {
         return true;
       }
     }
@@ -94,7 +94,7 @@ int lua_is_whitespace(lua_State* L) {
     size_t len = strlen(input);
     bool is_whitespace = true;
     for (size_t i = 0; i < len; ++i) {
-      if (!isspace(input[i])) {
+      if (!std::isspace(static_cast<unsigned char>(input[i]))) {
         is_whitespace = false;
       }
     }
@@ -103,7 +103,10 @@ int lua_is_whitespace(lua_State* L) {
   return 1;
 }
 
-bool is_word_char(char c) { return isalnum(c) || c == '_' || c == '-'; }
+bool is_word_char(char c) {
+  unsigned char uc = static_cast<unsigned char>(c);
+  return std::isalnum(uc) || uc == '_' || uc == '-';
+}
 
 int lua_find_last_word_index(lua_State* L) {
   const char* input = luaL_checkstring(L, 1);
@@ -148,21 +151,24 @@ int lua_find_last_trigger_index(lua_State* L) {
 }
 
 // given a table and a list
-// retrieve the value from table[list[1]][list[1]][...]
+// retrieve the value from table[list[1]][list[2]][...]
 int lua_table_get(lua_State* L) {
   if (!lua_istable(L, 1) || !lua_istable(L, 2)) {
     lua_pushnil(L);
     return 1;
   }
 
-  int list_len = lua_objlen(L, 2);
-  if (lua_isnumber(L, -1)) {
-    list_len = (int)lua_tonumber(L, -1);
-  }
+  int list_len = static_cast<int>(lua_objlen(L, 2));
 
   lua_pushvalue(L, 1);
 
   for (int i = 1; i <= list_len; ++i) {
+    if (!lua_istable(L, -1)) {
+      lua_pop(L, 1);
+      lua_pushnil(L);
+      return 1;
+    }
+
     lua_pushinteger(L, i);
     lua_gettable(L, 2);
 
@@ -559,9 +565,8 @@ void push_completion_items(lua_State* L,
 
 EditDistanceOption parse_edit_distance_option(lua_State* L) {
   EditDistanceOption option;
-  option.keyword = get_optional_string(L, "keyword")
-                       ? *get_optional_string(L, "keyword")
-                       : "";
+  auto keyword = get_optional_string(L, "keyword");
+  option.keyword = keyword ? *keyword : "";
 
   lua_getfield(L, -1, "insert_cost");
   option.insert_cost = luaL_optinteger(L, -1, 0);
@@ -668,7 +673,7 @@ std::pair<double, bool> edit_distance(const std::string& s1,
 }
 
 struct CompareCompletionItem {
-  bool operator()(const CompletionItem& a, const CompletionItem& b) {
+  bool operator()(const CompletionItem& a, const CompletionItem& b) const {
     int format_a = a.insert_text_format ? *a.insert_text_format : 1;
     int format_b = b.insert_text_format ? *b.insert_text_format : 1;
     if (format_a == format_b) {
@@ -679,8 +684,10 @@ struct CompareCompletionItem {
         return cost_a < cost_b;
       }
 
-      if (a.sort_text && b.sort_text) {
-        return *a.sort_text < *b.sort_text;
+      const std::string& sort_a = a.sort_text ? *a.sort_text : a.label;
+      const std::string& sort_b = b.sort_text ? *b.sort_text : b.label;
+      if (sort_a != sort_b) {
+        return sort_a < sort_b;
       }
       return a.label < b.label;
     }
@@ -906,6 +913,7 @@ int lua_interact(lua_State*) {
 }
 
 int lua_cat_emoji(lua_State* L) {
+  std::lock_guard<std::mutex> lock(context.mutex);
   std::string emoji = context.cat.get_emoji();
   lua_pushstring(L, emoji.c_str());
   return 1;
@@ -917,15 +925,24 @@ int lua_cat_emoji(lua_State* L) {
  * param3: col (1-indexed)
  * param4: start (1-indexed)
  * param5: edit distance option
+ * param6: optional end_col (defaults to col)
  */
 int lua_get_completion_items(lua_State* L) {
+  std::lock_guard<std::mutex> lock(context.mutex);
+
   int bufnr = luaL_checkinteger(L, 1);
   int line = luaL_checkinteger(L, 2);
   int col = luaL_checkinteger(L, 3);
   int start = luaL_checkinteger(L, 4);
   luaL_checktype(L, 5, LUA_TTABLE);
+  int end_col = luaL_optinteger(L, 6, col);
 
   CacheKey key{bufnr, line, col};
+
+  if (!context.completion_items.has_value(key)) {
+    lua_newtable(L);
+    return 1;
+  }
 
   lua_pushvalue(L, 5);
   EditDistanceOption option = parse_edit_distance_option(L);
@@ -953,9 +970,11 @@ int lua_get_completion_items(lua_State* L) {
     }
   }
 
+  const double cost_threshold = option.max_cost * MAX_STARS;
+  const bool apply_max_cost = items.size() > 1;
   std::vector<CompletionItem> output;
   for (auto& item : items) {
-    if (item.is_subseq) {
+    if (item.is_subseq && (!apply_max_cost || item.cost <= cost_threshold)) {
       output.push_back(item);
     }
   }
@@ -965,18 +984,18 @@ int lua_get_completion_items(lua_State* L) {
       TextEdit te;
       te.new_text = get_text(item);
       Position s = {line - 1, start - 1};
-      Position e = {line - 1, col};
+      Position e = {line - 1, end_col};
       te.range = Range{s, e};
       item.text_edit = std::optional(te);
     } else {
       if (item.text_edit->range) {
-        item.text_edit->range->end.character = col;
+        item.text_edit->range->end.character = end_col;
       }
       if (item.text_edit->insert) {
-        item.text_edit->insert->end.character = col;
+        item.text_edit->insert->end.character = end_col;
       }
       if (item.text_edit->replace) {
-        item.text_edit->replace->end.character = col;
+        item.text_edit->replace->end.character = end_col;
       }
     }
   }
@@ -993,6 +1012,8 @@ int lua_get_completion_items(lua_State* L) {
  * param3: col (1-indexed)
  */
 int lua_has_cache(lua_State* L) {
+  std::lock_guard<std::mutex> lock(context.mutex);
+
   int bufnr = luaL_checkinteger(L, 1);
   int line = luaL_checkinteger(L, 2);
   int col = luaL_checkinteger(L, 3);
@@ -1005,6 +1026,7 @@ int lua_has_cache(lua_State* L) {
 }
 
 int lua_clear_completion_items(lua_State*) {
+  std::lock_guard<std::mutex> lock(context.mutex);
   context.completion_items.clear();
   return 0;
 }
@@ -1023,18 +1045,60 @@ int lua_get_stars(lua_State* L) {
   return 1;
 }
 
+size_t utf8_codepoint_count(const std::string& s) {
+  size_t count = 0;
+  for (unsigned char c : s) {
+    if ((c & 0xC0) != 0x80) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+std::string utf8_prefix(const std::string& s, size_t max_codepoints) {
+  size_t count = 0;
+  size_t byte_pos = 0;
+  while (byte_pos < s.size()) {
+    unsigned char c = static_cast<unsigned char>(s[byte_pos]);
+    if ((c & 0xC0) != 0x80) {
+      if (count == max_codepoints) {
+        break;
+      }
+      ++count;
+    }
+    ++byte_pos;
+  }
+  return s.substr(0, byte_pos);
+}
+
+std::string pad_right_utf8(const std::string& s, size_t target_width) {
+  size_t width = utf8_codepoint_count(s);
+  if (width >= target_width) {
+    return s;
+  }
+  return s + std::string(target_width - width, ' ');
+}
+
+std::string pad_left_utf8(const std::string& s, size_t target_width) {
+  size_t width = utf8_codepoint_count(s);
+  if (width >= target_width) {
+    return s;
+  }
+  return std::string(target_width - width, ' ') + s;
+}
+
 std::string abbreviate(const std::string& str, size_t length) {
   std::string s = trim(str);
   if (length < 3) {
-    return s.substr(0, std::min(s.length(), length));
+    return utf8_prefix(s, length);
   }
 
-  if (s.length() <= length) {
+  if (utf8_codepoint_count(s) <= length) {
     return s;
   }
 
   size_t content_length = length - 3;
-  return s.substr(0, content_length) + "...";
+  return utf8_prefix(s, content_length) + "...";
 }
 
 std::string format_completion_item(const std::string& symbol,
@@ -1042,37 +1106,31 @@ std::string format_completion_item(const std::string& symbol,
                                    const std::string& detail,
                                    size_t symbol_width, size_t label_width,
                                    size_t detail_width) {
-  return absl::StrFormat(" %*s  %-*s %*s", symbol_width, symbol, label_width,
-                         abbreviate(label, label_width - 3), detail_width,
-                         abbreviate(detail, detail_width));
+  size_t label_max = label_width > 3 ? label_width - 3 : label_width;
+  std::string fmt_symbol = pad_left_utf8(symbol, symbol_width);
+  std::string fmt_label = pad_right_utf8(abbreviate(label, label_max), label_width);
+  std::string fmt_detail = pad_left_utf8(abbreviate(detail, detail_width), detail_width);
+  return " " + fmt_symbol + "  " + fmt_label + " " + fmt_detail;
 }
 
 int lua_format_completion_item(lua_State* L) {
   luaL_checktype(L, 1, LUA_TTABLE);
   lua_pushvalue(L, 1);
 
-  lua_getfield(L, -1, "symbol");
-  std::string symbol = lua_tostring(L, -1);
-  lua_pop(L, 1);
-
-  lua_getfield(L, -1, "label");
-  std::string label = lua_tostring(L, -1);
-  lua_pop(L, 1);
-
-  lua_getfield(L, -1, "detail");
-  std::string detail = lua_tostring(L, -1);
-  lua_pop(L, 1);
+  std::string symbol = get_optional_string(L, "symbol").value_or("");
+  std::string label = get_optional_string(L, "label").value_or("");
+  std::string detail = get_optional_string(L, "detail").value_or("");
 
   lua_getfield(L, -1, "symbol_width");
-  size_t symbol_width = lua_tointeger(L, -1);
+  size_t symbol_width = static_cast<size_t>(std::max<lua_Integer>(0, luaL_optinteger(L, -1, 0)));
   lua_pop(L, 1);
 
   lua_getfield(L, -1, "label_width");
-  size_t label_width = lua_tointeger(L, -1);
+  size_t label_width = static_cast<size_t>(std::max<lua_Integer>(0, luaL_optinteger(L, -1, 0)));
   lua_pop(L, 1);
 
   lua_getfield(L, -1, "detail_width");
-  size_t detail_width = lua_tointeger(L, -1);
+  size_t detail_width = static_cast<size_t>(std::max<lua_Integer>(0, luaL_optinteger(L, -1, 0)));
   lua_pop(L, 1);
 
   std::string output = format_completion_item(
@@ -1080,7 +1138,7 @@ int lua_format_completion_item(lua_State* L) {
 
   lua_pop(L, 1);
 
-  lua_pushstring(L, output.c_str());
+  lua_pushlstring(L, output.data(), output.size());
   return 1;
 }
 

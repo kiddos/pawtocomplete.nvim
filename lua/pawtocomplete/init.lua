@@ -6,7 +6,7 @@ M.setup = function(opts)
   if expected_version then
     if vim.version.cmp(vim.version(), expected_version) < 0 then
       vim.notify(
-        string.format("[my-plugin] requires Neovim >= %s", min_version),
+        string.format("[pawtocomplete] requires Neovim >= %s", min_version),
         vim.log.levels.ERROR
       )
       return

@@ -7,6 +7,7 @@ local M = {}
 local config = require('pawtocomplete.config').get_config()
 local util = require('pawtocomplete.util')
 local paw = require('pawtocomplete.paw')
+local sig_ns_id = api.nvim_create_namespace('pawtocomplete.signature_hl')
 
 local context = {
   lsp = {
@@ -26,10 +27,31 @@ end
 
 M.auto_signature = util.debounce(function()
   local bufnr = api.nvim_get_current_buf()
+  if not api.nvim_buf_is_valid(bufnr) or not api.nvim_get_option_value('modifiable', { buf = bufnr }) then
+    return
+  end
+
   local clients = lsp.get_clients({ bufnr = bufnr })
-  context.lsp.result = {}
+  if #clients == 0 then
+    return
+  end
 
   local left_char = get_left_char()
+  local has_trigger = false
+  for _, client in pairs(clients) do
+    local triggers = paw.table_get(client, { 'server_capabilities', 'signatureHelpProvider', 'triggerCharacters' }) or {}
+    if vim.tbl_contains(triggers, left_char) then
+      has_trigger = true
+      break
+    end
+  end
+
+  if not has_trigger then
+    return
+  end
+
+  context.lsp.result = {}
+
   for _, client in pairs(clients) do
     local triggers = paw.table_get(client, { 'server_capabilities', 'signatureHelpProvider', 'triggerCharacters' }) or {}
     if vim.tbl_contains(triggers, left_char) then
@@ -85,9 +107,17 @@ M.get_signatures = function()
   return signatures
 end
 
+local function get_buffer_width()
+  local win = api.nvim_get_current_win()
+  local info = fn.getwininfo(win)
+  local textoff = (info and info[1] and info[1].textoff) or 0
+  return math.max(0, api.nvim_win_get_width(win) - textoff)
+end
+
 M.signature_window_options = function()
   local lines = api.nvim_buf_get_lines(context.lsp.buffer, 0, -1, false)
-  local height, width = util.floating_dimensions(lines, config.signature.max_height, config.signature.max_width)
+  local win_max_width = math.min(config.signature.max_width, math.max(0, get_buffer_width() - 2))
+  local height, width = util.floating_dimensions(lines, config.signature.max_height, win_max_width)
 
   -- Compute position
   local win_line = fn.winline()
@@ -102,7 +132,7 @@ M.signature_window_options = function()
 
   -- Possibly adjust floating window dimensions to fit screen
   if space < height then
-    height, width = util.floating_dimensions(lines, space, config.signature.max_width)
+    height, width = util.floating_dimensions(lines, space, win_max_width)
   end
 
   -- Get zero-indexed current cursor position
@@ -135,11 +165,15 @@ end
 
 M.show_signature_window = util.debounce(function()
   if not context.lsp.result then
+    util.close_action_window(context.lsp)
+    context.lsp.text = nil
     return
   end
 
   local sigs = M.get_signatures()
   if #sigs == 0 then
+    util.close_action_window(context.lsp)
+    context.lsp.text = nil
     return
   end
 
@@ -167,29 +201,39 @@ M.show_signature_window = util.debounce(function()
   create_buffer(context.lsp, 'function-signature')
   lsp.util.stylize_markdown(context.lsp.buffer, markdown_lines, {})
 
-  -- Highlight active parameters
-  -- The signatures start after the first match of ``` language
-  -- Usually line 2 (index 1)
-  local ns_id = api.nvim_create_namespace('pawtocomplete.signature_hl')
-  for i, sig in ipairs(sigs) do
-    local active_param_idx = sig.activeParameter
-    local params = sig.parameters
-    if params and params[active_param_idx + 1] then
-      local param = params[active_param_idx + 1]
-      local label = param.label
-      local start_col, end_col
-
-      if type(label) == 'table' then
-        start_col, end_col = label[1], label[2]
-      elseif type(label) == 'string' then
-        start_col, end_col = sig.label:find(label, 1, true)
-        if start_col then
-          start_col = start_col - 1 -- 0-indexed
-        end
+  -- Highlight active parameters by locating each signature label in the stylized buffer
+  local buf_lines = api.nvim_buf_get_lines(context.lsp.buffer, 0, -1, false)
+  local search_from = 1
+  for _, sig in ipairs(sigs) do
+    local sig_line_idx = nil
+    for line_idx = search_from, #buf_lines do
+      if buf_lines[line_idx]:find(sig.label, 1, true) then
+        sig_line_idx = line_idx - 1 -- 0-indexed for nvim_buf_add_highlight
+        search_from = line_idx + 1
+        break
       end
+    end
 
-      if start_col and end_col then
-        api.nvim_buf_add_highlight(context.lsp.buffer, ns_id, 'LspSignatureActiveParameter', i, start_col, end_col)
+    if sig_line_idx then
+      local active_param_idx = sig.activeParameter
+      local params = sig.parameters
+      if params and params[active_param_idx + 1] then
+        local param = params[active_param_idx + 1]
+        local label = param.label
+        local start_col, end_col
+
+        if type(label) == 'table' then
+          start_col, end_col = label[1], label[2]
+        elseif type(label) == 'string' then
+          start_col, end_col = sig.label:find(label, 1, true)
+          if start_col then
+            start_col = start_col - 1 -- 0-indexed
+          end
+        end
+
+        if start_col and end_col then
+          api.nvim_buf_add_highlight(context.lsp.buffer, sig_ns_id, 'LspSignatureActiveParameter', sig_line_idx, start_col, end_col)
+        end
       end
     end
   end
@@ -197,7 +241,13 @@ M.show_signature_window = util.debounce(function()
   context.lsp.text = cur_text
   if fn.mode() == 'i' and #cur_text > 0 then
     local options = M.signature_window_options()
-    util.open_action_window(context.lsp, options)
+    local min_width = config.signature.min_width or 80
+    if get_buffer_width() >= min_width and options.height > 0 and options.width > 0 then
+      util.open_action_window(context.lsp, options)
+    else
+      util.close_action_window(context.lsp)
+      context.lsp.text = nil
+    end
   end
 end, config.signature.delay)
 
