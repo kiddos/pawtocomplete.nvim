@@ -161,4 +161,35 @@ struct Context {
   Cat cat;
 };
 
+constexpr int MAX_STARS = 5;
+
+std::string trim(const std::string& str);
+std::string trim_long_text(const std::string& s, size_t max_len);
+bool has_none_space(const char* s);
+bool is_word_char(char c);
+bool is_handled_completion_field(std::string_view key);
+std::pair<double, bool> edit_distance(const std::string& s1,
+                                      const EditDistanceOption& option);
+
+struct CompareCompletionItem {
+  bool operator()(const CompletionItem& a, const CompletionItem& b) const;
+};
+
+std::string& get_text(CompletionItem& item);
+void set_text_edit(std::vector<CompletionItem>& items, CompletionParam& param);
+int longest_common_prefix(const std::string& s1, const std::string& s2);
+double compute_cost(const std::string& text, double dist,
+                    const EditDistanceOption& option);
+
+size_t utf8_codepoint_count(const std::string& s);
+std::string utf8_prefix(const std::string& s, size_t max_codepoints);
+std::string pad_right_utf8(const std::string& s, size_t target_width);
+std::string pad_left_utf8(const std::string& s, size_t target_width);
+std::string abbreviate(const std::string& str, size_t length);
+std::string format_completion_item(const std::string& symbol,
+                                   const std::string& label,
+                                   const std::string& detail,
+                                   size_t symbol_width, size_t label_width,
+                                   size_t detail_width);
+
 #endif /* end of include guard: PAW_H */

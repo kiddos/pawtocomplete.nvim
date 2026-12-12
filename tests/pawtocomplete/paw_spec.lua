@@ -357,4 +357,94 @@ describe('paw', function()
     local emoji2 = paw.cat_emoji()
     assert(emoji2 ~= nil)
   end)
+
+  it('table_get returns nil when intermediate value is not a table', function()
+    local data = { a = 'not_a_table' }
+    assert.is_nil(paw.table_get(data, { 'a', 'b' }))
+    assert.is_nil(paw.table_get('not_a_table', { 'a' }))
+  end)
+
+  it('format_completion_item handles nil fields and UTF-8 icons safely', function()
+    local line = paw.format_completion_item({
+      symbol = '󰉿',
+      label = 'héllo_wörld',
+      detail = nil,
+      symbol_width = 3,
+      label_width = 10,
+      detail_width = 8,
+    })
+    assert.is_string(line)
+    assert.is_true(vim.fn.strdisplaywidth(line) > 0)
+  end)
+
+  it('get_completion_items does not populate cache on miss and filters by max_cost', function()
+    paw.clear_completion_items()
+    local miss = paw.get_completion_items(99, 1, 1, 1, { keyword = 'a' })
+    assert.are.equal(0, #miss)
+    assert.is_false(paw.has_cache(99, 1, 1))
+
+    paw.insert_items({
+      { label = 'alpha', kind = 1 },
+      { label = 'zebra', kind = 1 },
+    }, 1, 100, 1, 0)
+
+    local filtered = paw.get_completion_items(100, 1, 0, 1, {
+      keyword = 'a',
+      insert_cost = 1,
+      delete_cost = 1,
+      substitude_cost = 2,
+      max_cost = 0.9,
+    }, 1)
+    assert.are.equal(1, #filtered)
+    assert.are.equal('alpha', filtered[1].label)
+    assert.are.equal(1, filtered[1].textEdit.range['end'].character)
+  end)
+
+  it('is_whitespace handles strings, tables, and non-ASCII bytes safely', function()
+    assert.is_true(paw.is_whitespace(''))
+    assert.is_true(paw.is_whitespace('  \t\n'))
+    assert.is_false(paw.is_whitespace('  a '))
+    assert.is_false(paw.is_whitespace('é'))
+    assert.is_true(paw.is_whitespace({ ' ', '\t' }))
+    assert.is_false(paw.is_whitespace({ ' ', 'x' }))
+  end)
+
+  it('get_completion_start resolves trigger character offsets', function()
+    local client = {
+      server_capabilities = {
+        completionProvider = {
+          triggerCharacters = { '.', ':' },
+        },
+      },
+    }
+    assert.are.equal(4, paw.get_completion_start(client, 'foo.bar'))
+    assert.are.equal(5, paw.get_completion_start(client, 'foo::bar'))
+    assert.are.equal(-1, paw.get_completion_start(client, 'foobar'))
+  end)
+
+  it('merges multi-client items and sorts by insertTextFormat and sortText/label', function()
+    paw.clear_completion_items()
+    paw.insert_items({
+      { label = 'beta', kind = 1, sortText = '02' },
+      { label = 'snip', kind = 15, insertTextFormat = 2, sortText = '99' },
+    }, 1, 101, 1, 0)
+    paw.insert_items({
+      { label = 'alpha', kind = 1 },
+    }, 2, 101, 1, 0)
+
+    local output = paw.get_completion_items(101, 1, 0, 1, {
+      keyword = '',
+      insert_cost = 1,
+      delete_cost = 1,
+      substitude_cost = 2,
+      max_cost = 2.0,
+    })
+
+    assert.are.equal(3, #output)
+    assert.are.equal('snip', output[1].label)
+    assert.are.equal(1, output[1].clientId)
+    assert.are.equal('beta', output[2].label)
+    assert.are.equal('alpha', output[3].label)
+    assert.are.equal(2, output[3].clientId)
+  end)
 end)

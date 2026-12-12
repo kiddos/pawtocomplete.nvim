@@ -300,4 +300,39 @@ describe('completion text edit and snippet expansion', function()
       error(err)
     end
   end)
+
+  it('respects client utf-16 offset_encoding when applying textEdit on non-ASCII lines', function()
+    api.nvim_buf_set_lines(bufnr, 0, -1, false, { 'local s = "😀" .. fo' })
+    -- "😀" is 4 UTF-8 bytes and 2 UTF-16 code units; 'fo' starts at byte 20 / UTF-16 col 18
+    api.nvim_win_set_cursor(0, { 1, 22 })
+
+    local orig_get_client = vim.lsp.get_client_by_id
+    vim.lsp.get_client_by_id = function(id)
+      if id == 77 then
+        return { id = 77, offset_encoding = 'utf-16' }
+      end
+      return orig_get_client(id)
+    end
+
+    local item = {
+      clientId = 77,
+      label = 'foobar',
+      insertTextFormat = 1,
+      textEdit = {
+        range = {
+          start = { line = 0, character = 18 },
+          ['end'] = { line = 0, character = 20 },
+        },
+        newText = 'foobar',
+      },
+    }
+
+    local ok, err = pcall(completion.apply_text_edit, item)
+    vim.lsp.get_client_by_id = orig_get_client
+    if not ok then
+      error(err)
+    end
+
+    assert.are.equal('local s = "😀" .. foobar', api.nvim_get_current_line())
+  end)
 end)
