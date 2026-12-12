@@ -17,7 +17,9 @@ extern "C" {
 #include "paw.h"
 
 /**
- * param1: text
+ * param1: input (string) text to trim and truncate
+ * param2: max_len (integer) maximum length before appending "..."
+ * returns: trimmed string
  */
 int lua_trim_long_text(lua_State* L) {
   const char* input = luaL_checkstring(L, 1);
@@ -29,7 +31,8 @@ int lua_trim_long_text(lua_State* L) {
 }
 
 /**
- * param1: table|string
+ * param1: input (table|string) array of strings or single string
+ * returns: boolean indicating whether input contains only whitespace
  */
 int lua_is_whitespace(lua_State* L) {
   if (lua_istable(L, 1)) {
@@ -73,6 +76,10 @@ int lua_is_whitespace(lua_State* L) {
   return 1;
 }
 
+/**
+ * param1: input (string) line text up to cursor
+ * returns: 0-indexed start offset of the trailing word, or nil if none
+ */
 int lua_find_last_word_index(lua_State* L) {
   const char* input = luaL_checkstring(L, 1);
   size_t len = strlen(input);
@@ -92,6 +99,11 @@ int lua_find_last_word_index(lua_State* L) {
   return 1;
 }
 
+/**
+ * param1: input (string) line text up to cursor
+ * param2: trigger_str (string) trigger character (uses first byte)
+ * returns: 0-indexed offset of matching trigger character, or nil if none
+ */
 int lua_find_last_trigger_index(lua_State* L) {
   const char* input = luaL_checkstring(L, 1);
   const char* trigger_str = luaL_checkstring(L, 2);
@@ -115,8 +127,11 @@ int lua_find_last_trigger_index(lua_State* L) {
   return 1;
 }
 
-// given a table and a list
-// retrieve the value from table[list[1]][list[2]][...]
+/**
+ * param1: table (table) root table to traverse
+ * param2: keys (table) 1-indexed array of keys: table[keys[1]][keys[2]][...]
+ * returns: nested value or nil if any intermediate key is missing/non-table
+ */
 int lua_table_get(lua_State* L) {
   if (!lua_istable(L, 1) || !lua_istable(L, 2)) {
     lua_pushnil(L);
@@ -156,7 +171,11 @@ int lua_table_get(lua_State* L) {
   return 1;
 }
 
-// Args: client (table), line_to_cursor (string)
+/**
+ * param1: client (table) LSP client table with server_capabilities
+ * param2: line_to_cursor (string) current line text before cursor
+ * returns: 0-indexed completion start column, or -1 if no trigger matched
+ */
 int lua_get_completion_start(lua_State* L) {
   luaL_checktype(L, 1, LUA_TTABLE);
   luaL_checkstring(L, 2);
@@ -578,6 +597,12 @@ CompletionParam parse_completion_param(lua_State* L) {
   return param;
 }
 
+/**
+ * param1: trigger_chars (table) array of trigger character strings
+ * param2: line (string) current line text
+ * param3: start (integer) 0-indexed offset in line to inspect
+ * returns: { triggerCharacter, triggerKind } table or nil
+ */
 int lua_find_trigger_context(lua_State* L) {
   if (lua_istable(L, 1)) {
     std::string line = luaL_checkstring(L, 2);
@@ -623,6 +648,10 @@ int lua_find_trigger_context(lua_State* L) {
 
 static Context context;
 
+/**
+ * params: none
+ * clears all cached completion items
+ */
 int lua_clear_items(lua_State*) {
   context.completion_items.clear();
   return 0;
@@ -658,12 +687,20 @@ int lua_insert_items(lua_State* L) {
   return 0;
 }
 
+/**
+ * params: none
+ * advances the cat mood state machine based on interaction timing
+ */
 int lua_interact(lua_State*) {
   std::lock_guard<std::mutex> lock(context.mutex);
   context.cat.Interact();
   return 0;
 }
 
+/**
+ * params: none
+ * returns: current cat mood emoji string
+ */
 int lua_cat_emoji(lua_State* L) {
   std::lock_guard<std::mutex> lock(context.mutex);
   std::string emoji = context.cat.get_emoji();
@@ -777,12 +814,20 @@ int lua_has_cache(lua_State* L) {
   return 1;
 }
 
+/**
+ * params: none
+ * clears all cached completion items
+ */
 int lua_clear_completion_items(lua_State*) {
   std::lock_guard<std::mutex> lock(context.mutex);
   context.completion_items.clear();
   return 0;
 }
 
+/**
+ * param1: cost (number) normalized completion cost in [0, 5]
+ * returns: star rating string (0 to 5 stars)
+ */
 int lua_get_stars(lua_State* L) {
   double cost = luaL_checknumber(L, 1);
   double p = static_cast<double>(MAX_STARS) - cost;
@@ -797,6 +842,10 @@ int lua_get_stars(lua_State* L) {
   return 1;
 }
 
+/**
+ * param1: item (table) { symbol, label, detail, symbol_width, label_width, detail_width }
+ * returns: formatted menu line string
+ */
 int lua_format_completion_item(lua_State* L) {
   luaL_checktype(L, 1, LUA_TTABLE);
   lua_pushvalue(L, 1);
