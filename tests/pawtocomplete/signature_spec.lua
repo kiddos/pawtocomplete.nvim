@@ -1,6 +1,6 @@
 local api = vim.api
 local config = require('pawtocomplete.config')
-config.merge_option({ signature = { delay = 10 } })
+config.merge_option({ signature = { delay = 10, min_width = 80 } })
 local signature = require('pawtocomplete.signature')
 
 describe('signature', function()
@@ -21,8 +21,7 @@ describe('signature', function()
     orig_mode = vim.fn.mode
     orig_columns = vim.o.columns
     orig_lines = vim.o.lines
-    vim.o.columns = 120
-    vim.o.lines = 40
+    vim.cmd('set columns=120 lines=40')
     pcall(api.nvim_win_set_width, 0, 120)
   end)
 
@@ -90,11 +89,12 @@ describe('signature', function()
     })
 
     signature.auto_signature()
-    vim.wait(1000, function()
+    local opened = vim.wait(1000, function()
       return #count_floating_wins() > 0
     end)
 
     local float_wins = count_floating_wins()
+    assert.is_true(opened)
     assert.are.equal(1, #float_wins)
 
     local float_buf = api.nvim_win_get_buf(float_wins[1])
@@ -106,7 +106,7 @@ describe('signature', function()
   end)
 
   it('does not show signature window when buffer width < min_width', function()
-    vim.o.columns = 60
+    vim.cmd('set columns=60')
     pcall(api.nvim_win_set_width, 0, 60)
     api.nvim_buf_set_lines(bufnr, 0, -1, false, { 'foo(' })
     api.nvim_win_set_cursor(0, { 1, 4 })
@@ -138,16 +138,18 @@ describe('signature', function()
     })
 
     signature.auto_signature()
-    vim.wait(1000, function()
+    local opened = vim.wait(1000, function()
       return #count_floating_wins() > 0
     end)
+    assert.is_true(opened)
     assert.are.equal(1, #count_floating_wins())
 
     setup_mock_client({ signatures = {} })
     signature.auto_signature()
-    vim.wait(1000, function()
+    local closed = vim.wait(1000, function()
       return #count_floating_wins() == 0
     end)
+    assert.is_true(closed)
     assert.are.equal(0, #count_floating_wins())
   end)
 end)
